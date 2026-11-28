@@ -1,6 +1,6 @@
 """Versioned prompts for learner-level adaptation and factuality review."""
 
-PROMPT_VERSION = "2026-10-23.3"
+PROMPT_VERSION = "2026-11-28.1"
 
 # The factuality review rejects any added fact, so no level asks the model to add
 # definitions or explanations; simplification works by shorter sentences and plainer words.
@@ -21,6 +21,17 @@ LEVEL_INSTRUCTIONS = {
         "but keep the full meaning, key facts, numbers, names, qualifications, and important detail."
     ),
 }
+
+
+EMPTY_OUTPUT_FEEDBACK = "The previous output was empty. Produce a genuine rewrite while preserving meaning."
+
+
+def unchanged_output_feedback(level: str) -> str:
+    """Retry feedback when the model returned the source text itself."""
+    return (
+        f"The previous output was identical to the source. Rewrite it for the {level} level: {LEVEL_INSTRUCTIONS[level]} "
+        "Change the wording and the sentence structure; do not return the source text."
+    )
 
 
 def simplification_prompt(original_text: str, level: str, feedback: str = "") -> str:

@@ -123,7 +123,7 @@ def main(argv=None) -> int:
     parser.add_argument("--levels", nargs="+", default=list(DEFAULT_LEVELS), choices=DEFAULT_LEVELS)
     parser.add_argument("--model", help="Gemini model for this run only (otherwise GEMINI_MODEL or the default)")
     parser.add_argument("--pause", type=float, default=15.0, help="seconds to wait between runs")
-    parser.add_argument("--out", type=Path, help="results file (default: results/experiment_<model>.jsonl)")
+    parser.add_argument("--out", type=Path, help="results file (default: results/experiment_<model>_<prompt version>.jsonl)")
     parser.add_argument("--max-runs", type=int, help="stop after this many new runs")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and make no API requests")
     args = parser.parse_args(argv)
@@ -139,7 +139,7 @@ def main(argv=None) -> int:
 
     settings = get_settings()
     model = settings.model
-    out = args.out or ROOT / "results" / f"experiment_{model}.jsonl"
+    out = args.out or ROOT / "results" / f"experiment_{model}_{PROMPT_VERSION}.jsonl"
     passages = load_passages(args.passages)
     done = load_done(out)
     todo = [

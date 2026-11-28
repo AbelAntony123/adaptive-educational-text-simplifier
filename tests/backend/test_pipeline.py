@@ -134,6 +134,52 @@ LIVE_BEGINNER = (
 )
 
 
+class NumberMatchingTests(unittest.TestCase):
+    """The numbers check must not fail correct text that writes numbers differently."""
+
+    def missing(self, original, simplified):
+        from pipeline.verification import _missing_terms
+
+        return _missing_terms(original, simplified)
+
+    def test_number_words_match_digits(self):
+        source = "Adults need between 7 and 9 hours of sleep."
+        self.assertEqual(self.missing(source, "Adults need seven to nine hours of sleep."), [])
+
+    def test_compound_number_words_match(self):
+        self.assertEqual(self.missing("There were 42 parts and 21 tools.", "There were forty-two parts and twenty one tools."), [])
+        self.assertEqual(self.missing("It costs 90 dollars.", "It costs ninety dollars."), [])
+
+    def test_percent_and_degrees_match_their_written_forms(self):
+        self.assertEqual(self.missing("Banks aim for 2% inflation.", "Banks aim for two percent inflation."), [])
+        self.assertEqual(self.missing("Banks aim for about 2 percent.", "Banks aim for 2% a year."), [])
+        self.assertEqual(self.missing("It melts at 30°C.", "It melts at thirty degrees Celsius."), [])
+        self.assertEqual(self.missing("It boils at 100 degrees Celsius.", "It boils at 100°C."), [])
+
+    def test_thousands_separators_do_not_matter(self):
+        self.assertEqual(self.missing("It is 8,849 metres high.", "It is 8849 metres high."), [])
+        self.assertEqual(self.missing("It is 8849 metres high.", "It is 8,849 metres high."), [])
+
+    def test_a_number_that_is_really_missing_still_fails(self):
+        self.assertEqual(self.missing("Adults need between 7 and 9 hours.", "Adults need seven hours."), ["9"])
+        self.assertEqual(self.missing("There were 42 parts.", "There were forty parts."), ["42"])
+        self.assertEqual(self.missing("It is 8,849 metres high.", "It is very high."), ["8849"])
+
+    def test_verify_no_longer_fails_the_two_real_false_alarms(self):
+        health = verify(
+            "Adults generally need between 7 and 9 hours of sleep each night.",
+            "Adults usually need seven to nine hours of sleep every night.",
+            verifier=lambda *_: {"supported": True, "meaning_preserved": True, "unsupported_claims": [], "omissions": [], "explanation": "ok"},
+        )
+        self.assertEqual(health[0]["status"], "PASS")
+        inflation = verify(
+            "Central banks often aim for an inflation rate of about 2 percent per year.",
+            "Central banks usually want an inflation rate of about two percent each year.",
+            verifier=lambda *_: {"supported": True, "meaning_preserved": True, "unsupported_claims": [], "omissions": [], "explanation": "ok"},
+        )
+        self.assertEqual(inflation[0]["status"], "PASS")
+
+
 class SimplificationCheckTests(unittest.TestCase):
     def test_real_beginner_output_passes_and_reports_the_numbers(self):
         check = simplification_check(LIVE_SOURCE, LIVE_BEGINNER, "Beginner")
@@ -403,6 +449,43 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(generate.call_count, 1)
         self.assertEqual(result["attempts"], 1)
         self.sleep.assert_not_called()
+
+    def test_unchanged_text_is_accepted_when_the_source_is_already_easy(self):
+        easy = "The cat sat on the mat. It was warm. The sun was out."
+        with patch.object(api, "generate_text", return_value=easy) as generate, patch.object(
+            api, "verify", side_effect=passing_checks
+        ), patch.object(api, "semantic_similarity", return_value=1.0):
+            result = api.simplify_text(easy, "Intermediate")
+        self.assertEqual(generate.call_count, 1)
+        self.assertEqual(result["simplified_text"], easy)
+        self.assertEqual(result["verification_status"], "PASS")
+        self.assertEqual(result["errors"], [])
+
+    def test_unchanged_text_for_a_hard_source_is_retried_with_level_specific_feedback(self):
+        with patch.object(api, "generate_text", side_effect=[LIVE_SOURCE, SIMPLIFIED]) as generate, patch.object(
+            api, "verify", side_effect=passing_checks
+        ), patch.object(api, "semantic_similarity", return_value=0.9):
+            result = api.simplify_text(LIVE_SOURCE, "Intermediate")
+        self.assertEqual(generate.call_count, 2)
+        feedback = generate.call_args_list[1].args[2]
+        self.assertIn("identical to the source", feedback)
+        self.assertIn("Intermediate level", feedback)
+        self.assertEqual(result["errors"], [])  # the recovered error is not reported
+        self.assertEqual(result["simplified_text"], SIMPLIFIED)
+
+    def test_unchanged_text_for_a_hard_source_that_never_changes_reports_the_error(self):
+        with patch.object(api, "generate_text", return_value=LIVE_SOURCE) as generate:
+            result = api.simplify_text(LIVE_SOURCE, "Beginner")
+        self.assertEqual(generate.call_count, 3)
+        self.assertEqual([e["code"] for e in result["errors"]], ["MODEL_OUTPUT_INVALID"] * 3)
+        self.assertEqual(result["simplified_text"], "")
+
+    def test_empty_output_gets_its_own_feedback(self):
+        with patch.object(api, "generate_text", side_effect=["", SIMPLIFIED]) as generate, patch.object(
+            api, "verify", side_effect=passing_checks
+        ), patch.object(api, "semantic_similarity", return_value=0.9):
+            api.simplify_text(TEXT, "Beginner")
+        self.assertIn("was empty", generate.call_args_list[1].args[2])
 
     def test_non_transient_errors_do_not_pause_or_retry(self):
         with patch.object(api, "generate_text", side_effect=LLMError("API_AUTH_ERROR", "Rejected.")) as generate:

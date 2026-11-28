@@ -7,8 +7,8 @@ import time
 from .config import get_settings
 from .evaluation import calculate_metrics
 from .llm_client import LLMError, generate_text, semantic_similarity
-from .prompts import PROMPT_VERSION
-from .verification import verify
+from .prompts import EMPTY_OUTPUT_FEEDBACK, PROMPT_VERSION, unchanged_output_feedback
+from .verification import source_is_already_easy, verify
 
 LEVELS = ("Beginner", "Intermediate", "Advanced")
 STATUSES = ("PASS", "FAIL", "NOT RUN")
@@ -79,6 +79,7 @@ def simplify_text(original_text: str, level: str) -> dict:
     attempts = 0
     quota_retries = 0
     errors: list[dict] = []
+    invalid_outputs: list[dict] = []  # reported only if no usable text is ever produced
     retry_feedback = ""
 
     while attempts < settings.max_attempts:
@@ -105,9 +106,12 @@ def simplify_text(original_text: str, level: str) -> dict:
                 continue
             errors.append(_error(exc.code, exc.public_message))
             break
-        if not candidate or candidate == text.strip():
-            retry_feedback = "The previous output was empty or unchanged. Produce a genuine rewrite while preserving meaning."
-            errors.append(_error("MODEL_OUTPUT_INVALID", "Gemini returned empty or unchanged text."))
+        unchanged = candidate == text.strip()
+        # An unchanged text is a valid answer when the source already reads as easily as this level requires;
+        # otherwise it is rejected and the retry says exactly what the level needs.
+        if not candidate or (unchanged and not source_is_already_easy(text, level_value)):
+            retry_feedback = unchanged_output_feedback(level_value) if candidate else EMPTY_OUTPUT_FEEDBACK
+            invalid_outputs.append(_error("MODEL_OUTPUT_INVALID", "Gemini returned empty or unchanged text."))
             continue
 
         best_text = candidate
@@ -133,6 +137,7 @@ def simplify_text(original_text: str, level: str) -> dict:
         retry_feedback = _feedback(best_details)
 
     if not best_text:
+        errors = invalid_outputs + errors
         if not errors:
             errors.append(_error("MODEL_OUTPUT_INVALID", "No usable simplification was produced."))
         return _result(text, level_value, attempts=attempts, errors=errors)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import json
+import sys
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -28,10 +29,63 @@ def fmt(value, digits=1, suffix="") -> str:
 
 
 def load():
-    summary = json.loads((ROOT / "results" / "summary.json").read_text(encoding="utf-8"))
-    path = next((ROOT / "results").glob("experiment_*.jsonl"))
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return summary, records, path.name
+    """Group all saved real results by prompt version. The newest version is 'current', the one before it the baseline."""
+    sys.path.insert(0, str(ROOT))
+    from experiments import summarize as summ
+
+    by_version: dict[str, list[dict]] = {}
+    names: dict[str, str] = {}
+    for path in sorted((ROOT / "results").glob("experiment_*.jsonl")):
+        for record in summ.load_records(path):
+            by_version.setdefault(record["prompt_version"], []).append(record)
+            names[record["prompt_version"]] = path.name
+    versions = sorted(by_version)
+    current = versions[-1]
+    summary = summ.summarize(by_version[current])
+    baseline = None
+    if len(versions) > 1:
+        baseline = {
+            "version": versions[-2],
+            "file": names[versions[-2]],
+            "summary": summ.summarize(by_version[versions[-2]]),
+            "records": by_version[versions[-2]],
+        }
+    return summary, by_version[current], names[current], baseline
+
+
+def comparison_html(summary: dict, baseline: dict) -> str:
+    old, new = baseline["summary"], summary
+    rows = []
+    for level in LEVELS:
+        o, n = old["levels"][level], new["levels"][level]
+        rows.append(
+            f"<tr><th>{level}</th><td>{o['PASS']} / {o['FAIL']} / {o['NOT RUN']} / {o['no_text']}</td>"
+            f"<td>{n['PASS']} / {n['FAIL']} / {n['NOT RUN']} / {n['no_text']}</td>"
+            f"<td>{fmt(o['mean_readability_gain'])}</td><td>{fmt(n['mean_readability_gain'])}</td></tr>"
+        )
+    total = lambda s, key: sum(s["levels"][level][key] for level in LEVELS)
+    rows.append(
+        f"<tr><th>All levels</th><td>{total(old, 'PASS')} / {total(old, 'FAIL')} / {total(old, 'NOT RUN')} / {total(old, 'no_text')}</td>"
+        f"<td>{total(new, 'PASS')} / {total(new, 'FAIL')} / {total(new, 'NOT RUN')} / {total(new, 'no_text')}</td><td></td><td></td></tr>"
+    )
+    return (
+        "<table class='data'><thead><tr><th>Level</th>"
+        f"<th>Before fixes<br><small>{esc(baseline['version'])}: PASS / FAIL / NOT RUN / no text</small></th>"
+        "<th>After fixes<br><small>PASS / FAIL / NOT RUN / no text</small></th>"
+        "<th>Mean readability change before</th><th>after</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+    )
+
+
+def comparison_md(summary: dict, baseline: dict) -> list[str]:
+    old = baseline["summary"]
+    lines = ["| Level | Before (PASS/FAIL/NOT RUN/no text) | After | Mean readability change before | after |", "|---|---|---|---|---|"]
+    for level in LEVELS:
+        o, n = old["levels"][level], summary["levels"][level]
+        lines.append(
+            f"| {level} | {o['PASS']}/{o['FAIL']}/{o['NOT RUN']}/{o['no_text']} | {n['PASS']}/{n['FAIL']}/{n['NOT RUN']}/{n['no_text']} | "
+            f"{fmt(o['mean_readability_gain'])} | {fmt(n['mean_readability_gain'])} |"
+        )
+    return lines
 
 
 def facts(summary: dict, records: list[dict]) -> dict:
@@ -58,6 +112,7 @@ def facts(summary: dict, records: list[dict]) -> dict:
         "fails": fails,
         "model": ", ".join(summary["models"]),
         "prompt": ", ".join(summary["prompt_versions"]),
+        "records": records,
     }
 
 
@@ -116,13 +171,28 @@ def findings(summary: dict, f: dict) -> list[str]:
     ]
     intermediate_invalid = f["by_level_codes"].get(("MODEL_OUTPUT_INVALID", "Intermediate"), 0)
     total_invalid = f["codes"].get("MODEL_OUTPUT_INVALID", 0)
-    where = (
-        f"All {total_invalid}" if intermediate_invalid == total_invalid else f"{intermediate_invalid} of the {total_invalid}"
-    )
-    items.append(
-        f"<b>Intermediate often returned text that was unchanged or empty:</b> {where} MODEL_OUTPUT_INVALID errors "
-        "(the model returned empty or unchanged text) occurred at the Intermediate level. In one run all three attempts did, so no text was produced."
-    )
+    harder_but_passed = [
+        r for r in f["records"]
+        if r["level"] in ("Beginner", "Intermediate") and r["status"] == "PASS"
+        and r["metrics"].get("readability_score") is not None and r["original_readability"] is not None
+        and r["metrics"]["readability_score"] < r["original_readability"]
+    ]
+    if harder_but_passed:
+        example = harder_but_passed[0]
+        items.append(
+            f"<b>The simplification check can pass while the Flesch score drops:</b> in {len(harder_but_passed)} Beginner or Intermediate "
+            f"run(s) readability fell although the check passed (for example {esc(example['passage_id'])} at {example['level']}: "
+            f"{fmt(example['original_readability'])} to {fmt(example['metrics']['readability_score'])}), because the average sentence got shorter and the "
+            "check accepts either improvement. Requiring both, or weighting them, should be considered."
+        )
+    if total_invalid:
+        where = f"all {total_invalid}" if intermediate_invalid == total_invalid else f"{intermediate_invalid} of {total_invalid}"
+        items.append(
+            f"<b>Empty or unchanged output:</b> the model returned empty or unchanged text in {total_invalid} attempt(s) "
+            f"that ended in an error ({where} at the Intermediate level)."
+        )
+    else:
+        items.append("<b>Empty or unchanged output:</b> no run ended with an empty or unchanged-text error.")
     if f["number_check_fails"] and len(f["number_check_fails"]) == len(f["fails"]):
         items.append(
             f"<b>Both FAIL results are probably false alarms:</b> the local check for numbers and terms failed because the model wrote "
@@ -133,6 +203,7 @@ def findings(summary: dict, f: dict) -> list[str]:
 
 
 LIMITS = [
+    "The fixes in section 5 were designed after looking at these same 24 cases, and the re-run used the same cases. The improvement therefore overstates how much better the system would do on new texts; a held-out set is needed.",
     "One model (gemini-3.5-flash-lite), one run per passage and level, 8 short passages: too small to draw statistical conclusions.",
     "The default model gemini-3.8-flash and gemini-3.5-flash were overloaded (HTTP 503/504) on the day of testing, which is why the lite model was used.",
     "Flesch Reading Ease and embedding similarity are automatic proxies. They do not prove that a learner understood the text. No human evaluation has been done yet.",
@@ -142,10 +213,9 @@ LIMITS = [
 ]
 
 NEXT = [
-    "Make the numbers check treat number words and digits as equal, then re-run the affected cases.",
     "Decide with the team what Advanced should mean, and whether it needs a different target than readability.",
-    "Investigate why Intermediate returns unchanged text, for example by strengthening its prompt or retrying with feedback.",
-    "Add a larger dataset, repeat each run several times, and compare against a plain one-shot prompt as a baseline.",
+    "Test on new passages that were not used to design the fixes, with a larger dataset and several repeats per case.",
+    "Compare against a plain one-shot prompt as a baseline, to show what the checks and retries add.",
     "Add human evaluation (simplicity, meaning preservation, fluency) and report agreement between raters.",
     "Compare more than one model, including a locally run open model.",
 ]
@@ -220,7 +290,39 @@ def example_html(records: list[dict]) -> str:
     return f"<div class='cols'>{source}<div>{box('Beginner output', beginner)}<br>{box('Advanced output', advanced)}</div></div>"
 
 
-def build_html(summary, records, results_name) -> str:
+FIXES = [
+    "<b>Numbers check:</b> number words, \"percent\", \"degrees Celsius\" and thousand separators now count as equal to their digit forms "
+    "(\"seven to nine\" matches 7 and 9; \"two percent\" matches 2%; \"8849\" matches 8,849). A number that is really missing still fails.",
+    "<b>Unchanged output:</b> an unchanged text is now accepted when the source already reads as easily as the level requires "
+    "(it is rejected otherwise). A rejected output is retried with feedback that quotes the level's own instruction.",
+    "<b>Error reporting:</b> an \"unchanged text\" error that a later attempt recovers from is no longer shown next to a good result.",
+    "<b>Not changed:</b> the Advanced level. What it should mean is a design decision for the project, so its behavior is unchanged.",
+]
+
+
+def fixes_section_html(summary: dict, baseline: dict | None) -> str:
+    if baseline is None:
+        return ""
+    total = lambda s, key: sum(s["levels"][level][key] for level in LEVELS)
+    old, new = baseline["summary"], summary
+    return (
+        "<h2>5. Fixes and re-run</h2>"
+        "<p>The first round exposed three problems. They were fixed in the code and the same 24 cases were run again "
+        f"(prompt version {esc(baseline['version'])} before, {esc(', '.join(summary['prompt_versions']))} after).</p>"
+        f"<ul>{''.join(f'<li>{item}</li>' for item in FIXES)}</ul>"
+        f"{comparison_html(summary, baseline)}"
+        f"<p><b>{total(old, 'PASS')} of {old['total_runs']} runs passed before and {total(new, 'PASS')} of {new['total_runs']} after.</b> "
+        "Server errors from Gemini vary from run to run (the second round saw none), so part of the drop in NOT RUN and no-text results comes "
+        "from the service being less busy and not from the code. The change in the numbers check was confirmed separately by replaying the "
+        "new check on the saved outputs: exactly the two false alarms changed and no other verdict did.</p>"
+        f"<p><b>Passing more often is not the same as simplifying better.</b> At the Intermediate level the pass rate rose, but the mean readability "
+        f"change fell from {fmt(old['levels']['Intermediate']['mean_readability_gain'])} to {fmt(new['levels']['Intermediate']['mean_readability_gain'])}. "
+        "Runs that failed or produced no text before now count, and the simplification check accepts shorter sentences even when the Flesch score drops. "
+        "The checks make results more reliable to read; they do not by themselves make the simplifications better.</p>"
+    )
+
+
+def build_html(summary, records, results_name, baseline=None) -> str:
     f = facts(summary, records)
     charts = {name: (REPORTS / "charts" / f"{name}.svg").read_text(encoding="utf-8") for name in ("readability", "outcomes")}
     shots = "".join(
@@ -239,8 +341,8 @@ def build_html(summary, records, results_name) -> str:
 <h2>1. Summary</h2>
 <p>The project rewrites educational text at three levels (Beginner, Intermediate, Advanced) and checks every result before showing a verdict.
 A Streamlit interface lets a user paste or upload text, compare the original with the rewrite, and see which checks ran, what the metrics are and whether anything failed.
-A Gemini-based pipeline does the rewriting and the review. A first experiment ran <b>{f['runs']} real simplifications</b> ({f['passages']} passages × 3 levels) with
-<code>{esc(f['model'])}</code>.</p>
+A Gemini-based pipeline does the rewriting and the review. An experiment ran <b>{f['runs']} real simplifications</b> ({f['passages']} passages × 3 levels) with
+<code>{esc(f['model'])}</code>{'; problems found in a first round were then fixed and the same cases re-run (section 5)' if baseline else ''}.</p>
 <div class="note"><b>How to read this report.</b> Screenshots 1 to 11 and the phone view use <b>demo (mock) data</b>: invented example text and numbers that only show how the interface behaves.
 They are not results. The results in section 4 come from real Gemini runs saved in <code>results/{esc(results_name)}</code>.</div>
 
@@ -286,16 +388,17 @@ They are not results. The results in section 4 come from real Gemini runs saved 
 
 <details><summary>All {f['runs']} runs</summary>{run_table_html(summary)}</details>
 
-<h2>5. Limitations</h2>
-<ul>{''.join(f'<li>{esc(item)}</li>' for item in LIMITS)}</ul>
+{fixes_section_html(summary, baseline)}
+<h2>{'6' if baseline else '5'}. Limitations</h2>
+<ul>{''.join(f'<li>{esc(item)}</li>' for item in (LIMITS if baseline else LIMITS[1:]))}</ul>
 
-<h2>6. Next steps</h2>
+<h2>{'7' if baseline else '6'}. Next steps</h2>
 <ol>{''.join(f'<li>{esc(item)}</li>' for item in NEXT)}</ol>
 
-<h2>7. Interface screenshots</h2>
+<h2>{'8' if baseline else '7'}. Interface screenshots</h2>
 {shots}
 
-<h2>8. Run it yourself</h2>
+<h2>{'9' if baseline else '8'}. Run it yourself</h2>
 <pre>python -m venv .venv
 .venv\\Scripts\\python -m pip install -r requirements.txt
 .venv\\Scripts\\python -m pip install -r pipeline\\requirements.txt
@@ -305,7 +408,7 @@ They are not results. The results in section 4 come from real Gemini runs saved 
 </main></body></html>"""
 
 
-def build_markdown(summary, records, results_name) -> str:
+def build_markdown(summary, records, results_name, baseline=None) -> str:
     f = facts(summary, records)
     strip = lambda text: text.replace("<b>", "**").replace("</b>", "**")
     lines = [
@@ -332,7 +435,10 @@ def build_markdown(summary, records, results_name) -> str:
             f"{fmt(s['mean_similarity'], 2)} | {fmt(s['mean_word_ratio'], 2)}x | {fmt(s['mean_attempts'])} | {s['total_api_requests']} |"
         )
     lines += ["", "## Findings", ""] + [f"- {strip(item)}" for item in findings(summary, f)]
-    lines += ["", "## Limitations", ""] + [f"- {item}" for item in LIMITS]
+    if baseline:
+        lines += ["", "## Fixes and re-run", "", "Problems from the first round were fixed and the same 24 cases re-run.", ""]
+        lines += [f"- {strip(item)}" for item in FIXES] + [""] + comparison_md(summary, baseline)
+    lines += ["", "## Limitations", ""] + [f"- {item}" for item in (LIMITS if baseline else LIMITS[1:])]
     lines += ["", "## Next steps", ""] + [f"{i}. {item}" for i, item in enumerate(NEXT, 1)]
     lines += ["", "## Screenshots", ""]
     for name, title, caption in SHOTS:
@@ -342,9 +448,9 @@ def build_markdown(summary, records, results_name) -> str:
 
 
 def main() -> int:
-    summary, records, results_name = load()
-    (REPORTS / "report.html").write_text(build_html(summary, records, results_name), encoding="utf-8")
-    (REPORTS / "REPORT.md").write_text(build_markdown(summary, records, results_name), encoding="utf-8")
+    summary, records, results_name, baseline = load()
+    (REPORTS / "report.html").write_text(build_html(summary, records, results_name, baseline), encoding="utf-8")
+    (REPORTS / "REPORT.md").write_text(build_markdown(summary, records, results_name, baseline), encoding="utf-8")
     print("Wrote reports/report.html and reports/REPORT.md")
     return 0
 

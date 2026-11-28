@@ -1,30 +1,46 @@
 # Adaptive Educational Text Simplification using LLMs: project report
-_2026-11-26_
+_2026-11-28_
 
 ## Summary
-24 real simplifications (8 passages x 3 levels) with `gemini-3.5-flash-lite`, prompt `2026-10-23.3`. 89 API requests, 192 seconds.
+24 real simplifications (8 passages x 3 levels) with `gemini-3.5-flash-lite`, prompt `2026-11-28.1`. 85 API requests, 89 seconds.
 
-> Screenshots 1 to 11 and the phone view use demo (mock) data: invented example numbers, not results. Real results are in `results/experiment_gemini-3.5-flash-lite.jsonl`.
+> Screenshots 1 to 11 and the phone view use demo (mock) data: invented example numbers, not results. Real results are in `results/experiment_gemini-3.5-flash-lite_2026-11-28.1.jsonl`.
 
 ## Results by level
 
 | Level | Runs | PASS | FAIL | NOT RUN | No text | Readability (source to output) | Mean change | Similarity | Words out/in | Attempts | Requests |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Beginner | 8 | 7 | 1 | 0 | 0 | 49.1 to 64.3 | 15.2 | 0.98 | 1.05x | 1.4 | 36 |
-| Intermediate | 8 | 5 | 1 | 1 | 1 | 46.1 to 53.1 | 7.0 | 0.98 | 0.99x | 1.9 | 28 |
-| Advanced | 8 | 7 | 0 | 1 | 0 | 49.1 to 0.7 | -48.4 | 0.96 | 0.88x | 1.1 | 25 |
+| Beginner | 8 | 8 | 0 | 0 | 0 | 49.1 to 63.3 | 14.1 | 0.98 | 1.00x | 1.0 | 32 |
+| Intermediate | 8 | 8 | 0 | 0 | 0 | 49.1 to 51.2 | 2.1 | 0.98 | 1.02x | 1.4 | 27 |
+| Advanced | 8 | 8 | 0 | 0 | 0 | 49.1 to -1.5 | -50.6 | 0.96 | 0.93x | 1.1 | 26 |
 
 ## Findings
 
-- **23 of 24 runs produced text**; 19 passed every check, 2 failed a check and 2 could not complete verification (a Gemini server error interrupted the run). 1 run produced no usable text at all.
-- **Beginner made text easier to read:** mean Flesch Reading Ease rose from 49.1 to 64.3 (+15.2), easier in 8 of 8 runs. **Intermediate** improved less (+7.0, easier in 6 of 7).
-- **Advanced did not simplify by this measure:** mean readability fell from 49.1 to 0.7. This follows from its prompt (concise, precise academic wording with the technical terms kept) and the fact that the Advanced level has no simplification target. It is a design question for the project, not a measurement error: the example below shows the actual text.
+- **24 of 24 runs produced text**; 24 passed every check, 0 failed a check and 0 could not complete verification (a Gemini server error interrupted the run). 0 run produced no usable text at all.
+- **Beginner made text easier to read:** mean Flesch Reading Ease rose from 49.1 to 63.3 (+14.1), easier in 8 of 8 runs. **Intermediate** improved less (+2.1, easier in 6 of 8).
+- **Advanced did not simplify by this measure:** mean readability fell from 49.1 to -1.5. This follows from its prompt (concise, precise academic wording with the technical terms kept) and the fact that the Advanced level has no simplification target. It is a design question for the project, not a measurement error: the example below shows the actual text.
 - **Embedding similarity stayed high in every run that produced text:** the means were 0.98 (Beginner), 0.98 (Intermediate) and 0.96 (Advanced). Because the score is (cosine + 1) / 2, values near 1 are expected, and similarity does not prove that the meaning or the facts were kept.
-- **Intermediate often returned text that was unchanged or empty:** All 5 MODEL_OUTPUT_INVALID errors (the model returned empty or unchanged text) occurred at the Intermediate level. In one run all three attempts did, so no text was produced.
-- **Both FAIL results are probably false alarms:** the local check for numbers and terms failed because the model wrote numbers as words ("seven to nine" instead of "7 and 9", "two percent" instead of "2 percent"). The meaning was kept. The checker should treat number words as equal to digits; it was not changed during the experiment so the results stay valid.
+- **The simplification check can pass while the Flesch score drops:** in 2 Beginner or Intermediate run(s) readability fell although the check passed (for example geography_nile at Intermediate: 59.9 to 47.8), because the average sentence got shorter and the check accepts either improvement. Requiring both, or weighting them, should be considered.
+- **Empty or unchanged output:** no run ended with an empty or unchanged-text error.
+
+## Fixes and re-run
+
+Problems from the first round were fixed and the same 24 cases re-run.
+
+- **Numbers check:** number words, "percent", "degrees Celsius" and thousand separators now count as equal to their digit forms ("seven to nine" matches 7 and 9; "two percent" matches 2%; "8849" matches 8,849). A number that is really missing still fails.
+- **Unchanged output:** an unchanged text is now accepted when the source already reads as easily as the level requires (it is rejected otherwise). A rejected output is retried with feedback that quotes the level's own instruction.
+- **Error reporting:** an "unchanged text" error that a later attempt recovers from is no longer shown next to a good result.
+- **Not changed:** the Advanced level. What it should mean is a design decision for the project, so its behavior is unchanged.
+
+| Level | Before (PASS/FAIL/NOT RUN/no text) | After | Mean readability change before | after |
+|---|---|---|---|---|
+| Beginner | 7/1/0/0 | 8/0/0/0 | 15.2 | 14.1 |
+| Intermediate | 5/1/1/1 | 8/0/0/0 | 7.0 | 2.1 |
+| Advanced | 7/0/1/0 | 8/0/0/0 | -48.4 | -50.6 |
 
 ## Limitations
 
+- The fixes in section 5 were designed after looking at these same 24 cases, and the re-run used the same cases. The improvement therefore overstates how much better the system would do on new texts; a held-out set is needed.
 - One model (gemini-3.5-flash-lite), one run per passage and level, 8 short passages: too small to draw statistical conclusions.
 - The default model gemini-3.8-flash and gemini-3.5-flash were overloaded (HTTP 503/504) on the day of testing, which is why the lite model was used.
 - Flesch Reading Ease and embedding similarity are automatic proxies. They do not prove that a learner understood the text. No human evaluation has been done yet.
@@ -34,12 +50,11 @@ _2026-11-26_
 
 ## Next steps
 
-1. Make the numbers check treat number words and digits as equal, then re-run the affected cases.
-2. Decide with the team what Advanced should mean, and whether it needs a different target than readability.
-3. Investigate why Intermediate returns unchanged text, for example by strengthening its prompt or retrying with feedback.
-4. Add a larger dataset, repeat each run several times, and compare against a plain one-shot prompt as a baseline.
-5. Add human evaluation (simplicity, meaning preservation, fluency) and report agreement between raters.
-6. Compare more than one model, including a locally run open model.
+1. Decide with the team what Advanced should mean, and whether it needs a different target than readability.
+2. Test on new passages that were not used to design the fixes, with a larger dataset and several repeats per case.
+3. Compare against a plain one-shot prompt as a baseline, to show what the checks and retries add.
+4. Add human evaluation (simplicity, meaning preservation, fluency) and report agreement between raters.
+5. Compare more than one model, including a locally run open model.
 
 ## Screenshots
 

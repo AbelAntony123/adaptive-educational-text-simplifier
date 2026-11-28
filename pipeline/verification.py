@@ -34,7 +34,8 @@ def simplification_check(original: str, simplified: str, level: str) -> dict[str
         f"average sentence length {length_before:.0f} to {length_after:.0f} words."
     )
     if before >= target["easy_enough"]:
-        return {"check": name, "status": "PASS", "explanation": f"The source is already easy to read. {numbers}"}
+        unchanged = " The text was returned unchanged because no simplification was needed." if simplified.strip() == original.strip() else ""
+        return {"check": name, "status": "PASS", "explanation": f"The source is already easy to read for this level. {numbers}{unchanged}"}
     if after - before >= target["gain"] or length_after <= length_before * (1 - target["shrink"]):
         return {"check": name, "status": "PASS", "explanation": f"The output is measurably easier to read. {numbers}"}
     return {
@@ -46,19 +47,63 @@ def simplification_check(original: str, simplified: str, level: str) -> dict[str
         ),
     }
 
+def source_is_already_easy(text: str, level: str) -> bool:
+    """True when the source already reads as easily as this level's target, so returning it unchanged is acceptable."""
+    target = SIMPLIFICATION_TARGETS.get(level)
+    score = readability_score(text)
+    return target is not None and score is not None and score >= target["easy_enough"]
+
+
 _NUMBER_RE = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)*(?:%|°[CF])?(?!\w)")
 _CAPITALIZED_RE = re.compile(r"\b[A-Z][A-Za-z0-9-]*(?:\s+[A-Z][A-Za-z0-9-]*)*")
 _TECHNICAL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:[-/][A-Za-z0-9]+)+\b")
 
+_UNITS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+          "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+          "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_NUMBER_WORD_RE = re.compile(
+    r"\b(?:(?P<tens>" + "|".join(_TENS) + r")(?:[-\s](?P<unit>one|two|three|four|five|six|seven|eight|nine))?"
+    r"|(?P<word>" + "|".join(_UNITS) + r"))\b",
+    re.IGNORECASE,
+)
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:percent|per\s+cent)\b", re.IGNORECASE)
+_DEGREES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*degrees?\s*(Celsius|Fahrenheit)\b", re.IGNORECASE)
+_THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+
+
+def _words_to_digits(match: re.Match) -> str:
+    if match.group("tens"):
+        return str(_TENS[match.group("tens").lower()] + _UNITS.get((match.group("unit") or "").lower(), 0))
+    return str(_UNITS[match.group("word").lower()])
+
+
+def _normalise_numbers(text: str) -> str:
+    """Write numbers one way so "seven", "7", "two percent", "2%" and "8,849" / "8849" compare as equal.
+
+    This is used only to look for the source's numbers in the output. The output is never changed. A word such
+    as "one" in "no one" also becomes "1", which can only hide a missing "1", never invent a failure.
+    """
+    text = _NUMBER_WORD_RE.sub(_words_to_digits, text)  # first, so "thirty degrees Celsius" becomes "30 degrees ..."
+    return _PERCENT_RE.sub(r"\1%", _normalise_source(text))
+
+
+def _normalise_source(text: str) -> str:
+    """Thousand separators and temperature units only. Number words in the source are left alone, so the
+    source never gains new numbers that the output would have to contain."""
+    text = _THOUSANDS_RE.sub("", text)
+    return _DEGREES_RE.sub(lambda m: f"{m.group(1)}°{m.group(2)[0].upper()}", text)
+
 
 def _missing_terms(original: str, simplified: str) -> list[str]:
-    targets = set(_NUMBER_RE.findall(original)) | set(_TECHNICAL_RE.findall(original))
+    source = _normalise_source(original)
+    targets = set(_NUMBER_RE.findall(source)) | set(_TECHNICAL_RE.findall(source))
     # Sentence-initial capitalization alone is not treated as a named entity.
-    for sentence in re.split(r"(?<=[.!?])\s+", original):
+    for sentence in re.split(r"(?<=[.!?])\s+", source):
         tokens = _CAPITALIZED_RE.findall(sentence)
         if tokens:
             targets.update(phrase for phrase in tokens[1:] if phrase.casefold() not in {"the", "a", "an"})
-    folded = simplified.casefold()
+    folded = _normalise_numbers(simplified).casefold()
     return sorted(term for term in targets if term.casefold() not in folded)
 
 
